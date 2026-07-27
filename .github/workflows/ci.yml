@@ -1,0 +1,183 @@
+# ============================================================
+# CI Workflow: Lint + Test
+#
+# Triggers on every push and pull request to main/develop.
+# Runs: Ruff (linting), Pytest (unit + integration tests)
+#
+# Services spun up in CI:
+#   - PostgreSQL 17 (matches production)
+#   - Redis 7 x3 nodes (matches consistent-hash cluster)
+# ============================================================
+
+name: CI — Lint & Test
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths:
+      - 'app/**'
+      - 'tests/**'
+      - 'alembic/**'
+      - 'requirements-ci.txt'
+      - 'pytest.ini'
+      - '.github/workflows/ci.yml'
+  pull_request:
+    branches: [ main, develop ]
+    paths:
+      - 'app/**'
+      - 'tests/**'
+      - 'alembic/**'
+      - 'requirements-ci.txt'
+      - 'pytest.ini'
+      - '.github/workflows/ci.yml'
+
+jobs:
+  # ──────────────────────────────────────────────────────────
+  # Job 1: Lint
+  # Fast, no services needed — acts as a quick gate.
+  # ──────────────────────────────────────────────────────────
+  lint:
+    name: 🔍 Lint (Ruff)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: requirements-ci.txt
+
+      - name: Install Ruff
+        run: pip install ruff==0.11.13
+
+      - name: Run Ruff linter
+        run: ruff check app/ tests/
+
+      - name: Run Ruff formatter check
+        run: ruff format --check app/ tests/
+
+  # ──────────────────────────────────────────────────────────
+  # Job 2: Test
+  # Integration tests against real Postgres + Redis services.
+  # ──────────────────────────────────────────────────────────
+  test:
+    name: 🧪 Test (Pytest)
+    runs-on: ubuntu-latest
+    needs: lint
+
+    # Declare the services that will be available as
+    # localhost:<port> inside the test runner container.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: url_shortener_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      redis-1:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+      redis-2:
+        image: redis:7
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+      redis-3:
+        image: redis:7
+        ports:
+          - 6381:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      # These override .env for CI — point to the test DB, not dev.
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/url_shortener_test
+      REDIS_NODE_URLS: '["redis://localhost:6379/0","redis://localhost:6380/0","redis://localhost:6381/0"]'
+      JWT_SECRET: ci-test-secret-key-not-for-production
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: requirements-ci.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-ci.txt
+
+      - name: Run Alembic migrations on test DB
+        run: alembic upgrade head
+
+      - name: Run tests with coverage
+        run: |
+          pytest tests/ \
+            --tb=short \
+            --asyncio-mode=auto \
+            -v \
+            --junitxml=reports/junit.xml
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: reports/junit.xml
+          retention-days: 14
+
+  # ──────────────────────────────────────────────────────────
+  # Job 3: Docker Build Validation
+  # Verifies the Dockerfile builds successfully on every PR.
+  # The actual push to registry is handled by cd.yml.
+  # ──────────────────────────────────────────────────────────
+  docker-build:
+    name: 🐳 Docker Build Check
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image (validation only — no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          tags: shorten-io:ci-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

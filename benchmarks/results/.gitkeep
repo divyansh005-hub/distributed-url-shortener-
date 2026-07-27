@@ -1,0 +1,3 @@
+# Raw CSV/HTML benchmark output files are gitignored.
+# This file preserves the directory in git.
+# Committed .txt analysis reports belong here.

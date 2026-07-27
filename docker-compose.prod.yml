@@ -1,0 +1,223 @@
+# ============================================================
+# Production Docker Compose
+#
+# KEY DIFFERENCES from docker-compose.yml (development):
+#
+#  1. No port exposure for DB/Redis — only internal network
+#  2. Nginx reverse proxy with SSL termination
+#  3. Frontend static build served by Nginx
+#  4. Named network isolation (backend vs frontend)
+#  5. Resource limits on all services
+#  6. Logging configuration for production log aggregation
+#  7. Images pulled from GHCR (not built locally)
+#
+# USAGE:
+#   docker compose -f docker-compose.prod.yml up -d
+# ============================================================
+
+services:
+
+  # ──────────────────────────────────────────────────────────
+  # Infrastructure: PostgreSQL
+  # ──────────────────────────────────────────────────────────
+  db:
+    image: postgres:17-alpine
+    container_name: shortener-db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # DB port is NOT exposed to the host in production
+
+  # ──────────────────────────────────────────────────────────
+  # Infrastructure: Redis Cluster (3 nodes)
+  # ──────────────────────────────────────────────────────────
+  redis-1:
+    image: redis:7-alpine
+    container_name: shortener-redis-1
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 300M
+
+  redis-2:
+    image: redis:7-alpine
+    container_name: shortener-redis-2
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 300M
+
+  redis-3:
+    image: redis:7-alpine
+    container_name: shortener-redis-3
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 300M
+
+  # ──────────────────────────────────────────────────────────
+  # Application: FastAPI API Server
+  # ──────────────────────────────────────────────────────────
+  api:
+    image: ghcr.io/${GITHUB_REPOSITORY}:${IMAGE_TAG:-latest}
+    container_name: shortener-api
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
+    env_file:
+      - .env.prod
+    networks:
+      - backend
+      - frontend
+    depends_on:
+      db:
+        condition: service_healthy
+      redis-1:
+        condition: service_healthy
+      redis-2:
+        condition: service_healthy
+      redis-3:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # ──────────────────────────────────────────────────────────
+  # Application: Analytics Worker
+  # ──────────────────────────────────────────────────────────
+  analytics-worker:
+    image: ghcr.io/${GITHUB_REPOSITORY}:${IMAGE_TAG:-latest}
+    container_name: shortener-analytics-worker
+    command: ["python", "-m", "app.workers.analytics_worker"]
+    env_file:
+      - .env.prod
+    networks:
+      - backend
+    depends_on:
+      db:
+        condition: service_healthy
+      redis-1:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  # ──────────────────────────────────────────────────────────
+  # Application: Flush Worker
+  # ──────────────────────────────────────────────────────────
+  flush-worker:
+    image: ghcr.io/${GITHUB_REPOSITORY}:${IMAGE_TAG:-latest}
+    container_name: shortener-flush-worker
+    command: ["python", "-m", "app.workers.flush_worker"]
+    env_file:
+      - .env.prod
+    networks:
+      - backend
+    depends_on:
+      db:
+        condition: service_healthy
+      redis-1:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  # ──────────────────────────────────────────────────────────
+  # Edge: Nginx Reverse Proxy
+  # ──────────────────────────────────────────────────────────
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: shortener-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/ssl:/etc/nginx/ssl:ro
+      # Serve the built frontend from the same volume
+      - frontend_build:/usr/share/nginx/html:ro
+    networks:
+      - frontend
+    depends_on:
+      - api
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  postgres_data:
+    driver: local
+  frontend_build:
+    driver: local
+
+networks:
+  backend:
+    driver: bridge
+    internal: true    # Backend services cannot reach the internet directly
+  frontend:
+    driver: bridge    # Only Nginx and API are on the frontend network
